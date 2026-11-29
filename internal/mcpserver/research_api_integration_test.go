@@ -254,6 +254,9 @@ func TestResearchClaimReplay(t *testing.T) {
 	}
 	server := httptest.NewServer(HTTPHandler(NewServer(db, "http://unused"), db, "https://ledger.example.com"))
 	defer server.Close()
+	if status, service := apiCall(t, "GET", server.URL+"/api/v1/ping", secret, ""); status != 200 || service["research_claim_replay"] != true {
+		t.Fatal("missing claim replay capability")
+	}
 	endpoint := server.URL + "/api/v1/research/claim"
 	const empty = "45bdfd0e-d02c-41d3-a5a0-0c45463d5322"
 	const request = "45bdfd0e-d02c-41d3-a5a0-0c45463d5323"

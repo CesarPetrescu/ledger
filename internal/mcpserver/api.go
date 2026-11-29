@@ -62,7 +62,7 @@ func apiHandler(db *store.DB, publicURL string) http.Handler {
 	}
 
 	mux.HandleFunc("GET /api/v1/ping", func(w http.ResponseWriter, r *http.Request) {
-		writeAPI(w, http.StatusOK, map[string]any{"key": key(r).Name, "scopes": key(r).Scopes})
+		writeAPI(w, http.StatusOK, map[string]any{"key": key(r).Name, "scopes": key(r).Scopes, "research_claim_replay": true})
 	})
 
 	// claim leases the oldest ready task, waiting up to wait_seconds (at most 25) for one to appear.

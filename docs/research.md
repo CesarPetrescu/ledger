@@ -142,7 +142,7 @@ A dispatcher loop:
 | `GET /api/v1/research/tasks?status=&limit=` | Overview. `status` is `queued`, `running`, `review`, `question`, `stopped`, `accepted`, `draft`, or `all`; the default is everything in flight |
 | `GET /api/v1/research/tasks/{id}` | One task with its spec, counters, progress, and checkpoint |
 
-Persist the request UUID before polling. Reuse it after a disconnect. With the same API key, replay returns the current live attempt and its original run token. An ended attempt returns `204`. An empty final poll also returns `204` on retry for 24 hours. Start the next poll with a fresh UUID after a definitive response.
+The authenticated ping endpoint advertises support with `research_claim_replay: true`. Persist the request UUID before polling. Reuse it after a disconnect. With the same API key, replay returns the current live attempt and its original run token. An ended attempt returns `204`. An empty final poll also returns `204` on retry for 24 hours. Start the next poll with a fresh UUID after a definitive response.
 
 `reason` is one of:
 - `first_run`;
