@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -131,8 +133,16 @@ t.attempt,t.failures,t.max_attempts,COALESCE(m.claimed_source,''),t.lease_until,
 FROM research_task t JOIN handoff h ON h.id=t.handoff_id JOIN handoff_message m ON m.id=t.message_id`
 
 func (db *DB) ResearchTask(ctx context.Context, id int64) (ResearchTask, error) {
+	return readResearchTask(ctx, db.Pool, id)
+}
+
+type researchReader interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func readResearchTask(ctx context.Context, q researchReader, id int64) (ResearchTask, error) {
 	var t ResearchTask
-	err := db.Pool.QueryRow(ctx, researchSelect+` WHERE t.handoff_id=$1`, id).Scan(&t.ID, &t.MessageID, &t.ProjectSlug, &t.Title, &t.State, &t.Phase, &t.Spec, &t.SpecVersion, &t.DependsOn,
+	err := q.QueryRow(ctx, researchSelect+` WHERE t.handoff_id=$1`, id).Scan(&t.ID, &t.MessageID, &t.ProjectSlug, &t.Title, &t.State, &t.Phase, &t.Spec, &t.SpecVersion, &t.DependsOn,
 		&t.Attempt, &t.Failures, &t.MaxAttempts, &t.Runner, &t.LeaseUntil, &t.HeartbeatAt, &t.Progress, &t.LastError, &t.Checkpoint, &t.CheckpointAttempt, &t.CheckpointAt, &t.ContinueFromTaskID, &t.ContinueFromAttempt, &t.CreatorClientID)
 	// The policy is fixed, so every task reads as until done, whatever an older stored spec held.
 	t.Spec.ExecutionMode = ExecutionUntilDone
@@ -322,12 +332,12 @@ type ResearchAvailable struct {
 	ProjectShared bool   `json:"project_shared"`
 }
 
-func (db *DB) researchAvailable(ctx context.Context, task ResearchTask) (ResearchAvailable, error) {
+func researchAvailable(ctx context.Context, q researchReader, task ResearchTask) (ResearchAvailable, error) {
 	a := ResearchAvailable{CheckpointAttempt: task.CheckpointAttempt}
 	if task.Checkpoint == "" {
 		a.CheckpointAttempt = nil
 	}
-	err := db.Pool.QueryRow(ctx, `SELECT
+	err := q.QueryRow(ctx, `SELECT
  count(*) FILTER (WHERE m.id<>$2 AND m.client_id<>'ledger'),
  count(*) FILTER (WHERE m.id<>$2 AND m.source=$3),
  (SELECT count(*) FROM handoff_file f JOIN handoff_message fm ON fm.id=f.message_id WHERE fm.handoff_id=$1 AND fm.work_state<>'draft'),
@@ -353,6 +363,18 @@ func (db *DB) ClaimResearchTaskWithKey(ctx context.Context, keyID int64, leaseSe
 	return db.claimResearchTask(ctx, leaseSeconds, source, APIKeyClientID(keyID), claimGuard{keyID: keyID})
 }
 
+// ErrClaimConsumed means this request already finished empty or its attempt is no longer live.
+var ErrClaimConsumed = errors.New("research claim request is complete")
+
+// ClaimResearchRequest replays a dispatcher's active attempt after a lost reply. The
+// bearer and UUID reproduce the run token; Ledger continues to store only its hash.
+func (db *DB) ClaimResearchRequest(ctx context.Context, key APIKey, bearer, requestID string, leaseSeconds int, finalPoll bool) (*ResearchClaim, error) {
+	mac := hmac.New(sha256.New, []byte(bearer))
+	mac.Write([]byte("ledger/research-claim/v1\x00" + requestID))
+	guard := claimGuard{keyID: key.ID, requestID: requestID, token: base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), finalPoll: finalPoll}
+	return db.claimResearchTask(ctx, leaseSeconds, key.Name, APIKeyClientID(key.ID), guard)
+}
+
 // ClaimResearchTaskWithAccess claims for an OAuth dispatcher, holding its access token row the same way,
 // so a revocation that commits first refuses the claim and one that commits later stops the run.
 func (db *DB) ClaimResearchTaskWithAccess(ctx context.Context, accessToken string, leaseSeconds int, source, clientID string) (*ResearchClaim, error) {
@@ -364,6 +386,9 @@ func (db *DB) ClaimResearchTaskWithAccess(ctx context.Context, accessToken strin
 type claimGuard struct {
 	keyID      int64
 	accessHash []byte
+	requestID  string
+	token      string
+	finalPoll  bool
 }
 
 func (db *DB) claimResearchTask(ctx context.Context, leaseSeconds int, source, clientID string, guard claimGuard) (*ResearchClaim, error) {
@@ -393,6 +418,35 @@ func (db *DB) claimResearchTask(ctx context.Context, leaseSeconds int, source, c
 			return nil, err
 		}
 	}
+	if guard.requestID != "" {
+		// Serialize polls with the same key and request ID, including an empty final poll.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, $2))`, guard.requestID, guard.keyID); err != nil {
+			return nil, err
+		}
+		var id *int64
+		var attempt *int
+		var reason string
+		err := tx.QueryRow(ctx, `SELECT handoff_id,attempt,reason FROM research_claim_receipt WHERE key_id=$1 AND request_id=$2`, guard.keyID, guard.requestID).Scan(&id, &attempt, &reason)
+		switch {
+		case err == nil:
+			if id == nil {
+				return nil, ErrClaimConsumed
+			}
+			run, err := lockResearch(ctx, tx, *id)
+			if IsNotFound(err) {
+				return nil, ErrClaimConsumed
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !run.Leased || run.Attempt != *attempt || run.ClaimedClientID != clientID {
+				return nil, ErrClaimConsumed
+			}
+			return readClaim(ctx, tx, *id, guard.token, reason)
+		case !errors.Is(err, pgx.ErrNoRows):
+			return nil, err
+		}
+	}
 	var family *string
 	if guard.accessHash != nil {
 		if err := tx.QueryRow(ctx, `SELECT family::text FROM oauth_token WHERE hash=$1 AND kind='access' AND NOT revoked AND expires_at>now() FOR SHARE`, guard.accessHash).Scan(&family); err != nil {
@@ -410,14 +464,26 @@ WHERE m.work_state='ready' AND NOT EXISTS (SELECT 1 FROM unnest(t.depends_on) d(
   LEFT JOIN research_task dt ON dt.handoff_id=d.id LEFT JOIN handoff_message dm ON dm.id=dt.message_id WHERE dm.work_state IS DISTINCT FROM 'done')
 ORDER BY m.status_updated_at,t.handoff_id LIMIT 1 FOR UPDATE OF h,m SKIP LOCKED`).Scan(&id, &messageID, &reason, &ran)
 	if errors.Is(err, pgx.ErrNoRows) {
+		if guard.finalPoll && guard.requestID != "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM research_claim_receipt WHERE key_id=$1 AND handoff_id IS NULL AND created_at < now()-interval '1 day'`, guard.keyID); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO research_claim_receipt(key_id,request_id) VALUES($1,$2)`, guard.keyID, guard.requestID); err != nil {
+				return nil, err
+			}
+			return nil, tx.Commit(ctx)
+		}
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	token, err := randomToken()
-	if err != nil {
-		return nil, err
+	token := guard.token
+	if token == "" {
+		token, err = randomToken()
+		if err != nil {
+			return nil, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE handoff_message SET work_state='in_progress',claimed_at=now(),claimed_source=$2,claimed_client_id=$3,
 seen_at=COALESCE(seen_at,now()),seen_source=COALESCE(seen_source,$2),seen_client_id=COALESCE(seen_client_id,$3),
@@ -439,22 +505,32 @@ claim_family=$3::uuid WHERE handoff_id=$1 RETURNING attempt`, id, leaseSeconds, 
 	if err := researchNote(ctx, tx, id, fmt.Sprintf("Run %d started by %s.", attempt, source)); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	task, err := db.ResearchTask(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	available, err := db.researchAvailable(ctx, task)
-	if err != nil {
-		return nil, err
-	}
 	switch {
 	case reason == "" && ran:
 		reason = "requeued"
 	case reason == "":
 		reason = "first_run"
+	}
+	if guard.requestID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO research_claim_receipt(key_id,request_id,handoff_id,attempt,reason) VALUES ($1,$2,$3,$4,$5)`, guard.keyID, guard.requestID, id, attempt, reason); err != nil {
+			return nil, err
+		}
+	}
+	claim, err := readClaim(ctx, tx, id, token, reason)
+	if err != nil {
+		return nil, err
+	}
+	return claim, tx.Commit(ctx)
+}
+
+func readClaim(ctx context.Context, q researchReader, id int64, token, reason string) (*ResearchClaim, error) {
+	task, err := readResearchTask(ctx, q, id)
+	if err != nil {
+		return nil, err
+	}
+	available, err := researchAvailable(ctx, q, task)
+	if err != nil {
+		return nil, err
 	}
 	return &ResearchClaim{Task: task, Token: token, Reason: reason, Available: available}, nil
 }

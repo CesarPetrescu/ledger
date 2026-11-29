@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cesarpetrescu/ledger/internal/store"
@@ -20,6 +22,8 @@ import (
 // two interfaces behave the same.
 
 const maxClaimWait = 25 * time.Second
+
+var claimUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type apiKeyContext struct{}
 
@@ -80,9 +84,26 @@ func apiHandler(db *store.DB, publicURL string) http.Handler {
 			apiError(w, http.StatusBadRequest, "invalid_request", "lease_seconds must be between 30 and 3600")
 			return
 		}
+		requestID := strings.ToLower(r.Header.Get("Idempotency-Key"))
+		if requestID != "" && !claimUUID.MatchString(requestID) {
+			apiError(w, http.StatusBadRequest, "invalid_request", "Idempotency-Key must be a UUID")
+			return
+		}
+		bearer, _ := bearerToken(r.Header)
 		deadline := time.Now().Add(wait)
 		for {
-			claim, err := db.ClaimResearchTaskWithKey(r.Context(), key(r).ID, input.LeaseSeconds, key(r).Name)
+			finalPoll := !time.Now().Before(deadline)
+			var claim *store.ResearchClaim
+			var err error
+			if requestID == "" {
+				claim, err = db.ClaimResearchTaskWithKey(r.Context(), key(r).ID, input.LeaseSeconds, key(r).Name)
+			} else {
+				claim, err = db.ClaimResearchRequest(r.Context(), key(r), bearer, requestID, input.LeaseSeconds, finalPoll)
+			}
+			if errors.Is(err, store.ErrClaimConsumed) {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			if errors.Is(err, store.ErrAPIKeyRevoked) {
 				apiUnauthorized(w)
 				return
@@ -97,7 +118,7 @@ func apiHandler(db *store.DB, publicURL string) http.Handler {
 				writeAPI(w, http.StatusOK, claimOutput(claim, publicURL))
 				return
 			}
-			if !time.Now().Before(deadline) {
+			if finalPoll {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
