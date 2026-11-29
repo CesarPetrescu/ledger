@@ -15,9 +15,12 @@ import (
 	"github.com/cesarpetrescu/ledger/internal/testdb"
 )
 
-func apiCall(t *testing.T, method, url, key, body string) (int, map[string]any) {
+func apiCall(t *testing.T, method, url, key, body string, headers ...http.Header) (int, map[string]any) {
 	t.Helper()
 	request, _ := http.NewRequest(method, url, strings.NewReader(body))
+	if len(headers) > 0 {
+		request.Header = headers[0].Clone()
+	}
 	if key != "" {
 		request.Header.Set("Authorization", "Bearer "+key)
 	}
@@ -236,5 +239,83 @@ func TestResearchAPIContinuesAcceptedResult(t *testing.T) {
 	}
 	if status, _ := apiCall(t, "POST", url, "wrong", body); status != 401 {
 		t.Fatal("unauthenticated continuation")
+	}
+}
+
+func TestResearchClaimReplay(t *testing.T) {
+	db, ctx := testdb.Open(t)
+	key, secret, err := db.CreateAPIKey(ctx, "Dispatcher", []string{store.ScopeResearchDispatch}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, other, err := db.CreateAPIKey(ctx, "Other", []string{store.ScopeResearchDispatch}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(HTTPHandler(NewServer(db, "http://unused"), db, "https://ledger.example.com"))
+	defer server.Close()
+	if status, service := apiCall(t, "GET", server.URL+"/api/v1/ping", secret, ""); status != 200 || service["research_claim_replay"] != true {
+		t.Fatal("missing claim replay capability")
+	}
+	endpoint := server.URL + "/api/v1/research/claim"
+	const empty = "45bdfd0e-d02c-41d3-a5a0-0c45463d5322"
+	const request = "45bdfd0e-d02c-41d3-a5a0-0c45463d5323"
+	post := func(bearer, id string) (int, map[string]any) {
+		return apiCall(t, "POST", endpoint, bearer, "", http.Header{"Idempotency-Key": []string{id}})
+	}
+	if status, _ := post(secret, "invalid"); status != 400 {
+		t.Fatalf("invalid key: %d", status)
+	}
+	waiting := make(chan int, 1)
+	go func() {
+		status, _ := apiCall(t, "POST", endpoint, secret, `{"wait_seconds":2}`, http.Header{"Idempotency-Key": []string{empty}})
+		waiting <- status
+	}()
+	if status, _ := post(secret, empty); status != 204 {
+		t.Fatalf("empty queue: %d", status)
+	}
+	for _, name := range []string{"First", "Second"} {
+		if _, err := db.CreateResearchTask(ctx, store.NewResearchTask{Title: name, Source: "owner", ClientID: "owner", Spec: store.ResearchSpec{Objective: name, Acceptance: []string{"Done"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status := <-waiting; status != 204 {
+		t.Fatalf("overlapping poll consumed work after 204: %d", status)
+	}
+	if status, _ := post(secret, empty); status != 204 {
+		t.Fatalf("completed empty request claimed work: %d", status)
+	}
+	type reply struct {
+		status int
+		body   map[string]any
+	}
+	results := make(chan reply, 2)
+	for range 2 {
+		go func() { status, body := post(secret, request); results <- reply{status, body} }()
+	}
+	first, second := <-results, <-results
+	if first.status != 200 || second.status != 200 || first.body["token"] == nil || first.body["token"] != second.body["token"] {
+		t.Fatal("simultaneous requests did not replay the same token")
+	}
+	task := first.body["task"].(map[string]any)
+	replay := second.body["task"].(map[string]any)
+	if task["id"] != replay["id"] || task["attempt"] != float64(1) || replay["attempt"] != task["attempt"] {
+		t.Fatal("changed attempt on replay")
+	}
+	status, separate := post(other, request)
+	if status != 200 || separate["token"] == first.body["token"] || separate["task"].(map[string]any)["id"] == task["id"] {
+		t.Fatal("request not scoped to its dispatcher key")
+	}
+	if status, _ := apiCall(t, "POST", server.URL+"/api/v1/research/tasks/"+task["id"].(string)+"/end", secret, `{"attempt":1,"error":"fixture"}`); status != 200 {
+		t.Fatalf("end %d", status)
+	}
+	if status, _ := post(secret, request); status != 204 {
+		t.Fatalf("stale replay took new work: %d", status)
+	}
+	if _, err := db.RevokeAPIKey(ctx, key.ID); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := post(secret, request); status != 401 {
+		t.Fatalf("revoked replay: %d", status)
 	}
 }

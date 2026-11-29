@@ -136,11 +136,13 @@ A dispatcher loop:
 | Call | Purpose |
 |---|---|
 | `GET /api/v1/ping` | Checks the key; returns its name and scopes |
-| `POST /api/v1/research/claim` | `{"wait_seconds": 0-25, "lease_seconds": 30-3600}`; returns `200` with the run as above, or `204` |
+| `POST /api/v1/research/claim` | `{"wait_seconds": 0-25, "lease_seconds": 30-3600}`; returns `200` with the run as above, or `204`. An optional UUID `Idempotency-Key` lets a dispatcher safely repeat an unanswered request. |
 | `POST /api/v1/research/tasks/{id}/renew` | `{"attempt": n}`; returns `{"lease_until"}`, or `409 lease_lost` |
 | `POST /api/v1/research/tasks/{id}/end` | `{"attempt": n, "error": "…"}`; returns the task |
 | `GET /api/v1/research/tasks?status=&limit=` | Overview. `status` is `queued`, `running`, `review`, `question`, `stopped`, `accepted`, `draft`, or `all`; the default is everything in flight |
 | `GET /api/v1/research/tasks/{id}` | One task with its spec, counters, progress, and checkpoint |
+
+The authenticated ping endpoint advertises support with `research_claim_replay: true`. Persist the request UUID before polling. Reuse it after a disconnect. With the same API key, replay returns the current live attempt and its original run token. An ended attempt returns `204`. An empty final poll also returns `204` on retry for 24 hours. Start the next poll with a fresh UUID after a definitive response.
 
 `reason` is one of:
 - `first_run`;
